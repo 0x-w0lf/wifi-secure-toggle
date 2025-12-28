@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="${1:-}"
+
+if [[ "$MODE" != "on" && "$MODE" != off ]]; then
+	echo "Usage: wifi-secure on|off"
+	exit 2
+fi
+
+ACTIVE_LINE="$(nmcli -t -f NAME,TYPE,DEVICE connection show --active | head -n1 || true)"
+if [[ -z "${ACTIVE_LINE}" ]]; then
+	echo "No active NetworkManager connection found."
+	exit 1
+fi
+
+CONN_NAME="${ACTIVE_LINE%%:*}"
+REST="${ACTIVE_LINE#*:}"
+CONN_TYPE="${REST%%:*}"
+CONN_DEV="${REST#*:}"
+
+RESOLVED_CONF="/etc/systemd/resolved.conf"
+BACKUP_CONF="/etc/systemd/resolved.conf.wifi-secure.bak"
+
+ensure_backup(){
+	[[ ! -f "$RESOLVED_CONF" ]] || touch "$RESOLVED_CONF"
+	[[ ! -f "$BACKUP_CONF" ]] || cp -a "$RESOLVED_CONF" "$BACKUP_CONF"
+}
+
+apply_on(){
+	ensure_backup
+	
+	nmcli connection modify "$CONN_NAME" ipv4.ignore-auto-dns yes || true
+	nmcli connection modify "$CONN_NAME" ipv6.ignore-auto-dns yes || true
+
+	awk '
+		BEGIN { inmain=0; d=0; fd=0; dot=0; stup=0 }
+		/^\[Resolve\]/ { inmain=1; print; next }
+		/^\[/ && $0 !~ /^\[Resolve\]/ { inmain=0; print; next }
+		
+		inmain==1 && $0 ~ /^DNS=/ { if(!d){ print "DNS=1.1.1.1 1.0.0.1"; d=1} next}
+		inmain==1 && $0 ~ /^FallbackDNS=/ { if(!fd){ print "FallbackDNS=9.9.9.9"; fd=1} next}
+		inmain==1 && $0 ~ /^DNSOverTLS=/ { if(!dot){ print "DNSOverTLS=yes"; dot=1} next}
+		inmain==1 && $0 ~ /^DNSStubListener=/ { if(!stub){ print "DNSStupListener=yes"; stub=1 } next}
+		
+		{ print }
+
+		END {
+			if(inmain==0) {
+				print "[Resolve]"
+			}
+			if(!d) print "DNS=1.1.1.1 1.0.0.1"
+			if(!fd) print "FallbackDNS=9.9.9.9"
+			if(!dot) print "DNSOverTLS=yes"
+			if(!stub) print "DNSStubListener=yes"
+		}
+	' "$RESOLVED_CONF" > "${RESOLVED_CONF}.tmp"
+	
+	mv "${RESOLVED_CONF}.tmp" "$RESOLVED_CONF"
+	
+	systemctl restart systemd-resolved
+	nmcli connection up "$CONN_NAME" >/dev/null || true
+
+	echo "ON: DoT forced + ignore DHCP DNS"
+	echo "Active: $CONN_NAME ($CONN_TYPE on $CONN_DEV)"
+}
+
+apply_off(){
+	ensure_backup
+	
+	nmcli connection modify "$CONN_NAME" ipv4.ignore-auto-dns no || true
+	nmcli connection modify "$CONN_NAME" ipv6.ignore-auto-dns no || true
+	
+	if [[ -z "${RESOLVED_CONF:-}" ]]; then
+		echo "RESOLVED_CONF is empty"
+		exit 1
+	fi
+
+	[[ ! -f "$RESOLVED_CONF" ]] || touch "$RESOLVED_CONF"
+
+	tmp_file="$(mktemp)"
+
+	awk '
+		BEGIN { inmain=0; dot=0 }
+		/^\[Resolve\]/ { inmain=1; print; next }
+		/^\[/ && $0 !~ /^\[Resolve\]/ { inmain=0; print; next }
+
+		inmain==1 && $0 ~ /^DNS=/ { next }
+		inmain==1 && $0 ~ /^FallbackDNS=/ { next }
+		inmain==1 && $0 ~ /^DNSOverTLS=/ { if(!dot) { print "DNSOverTLS=no"; dot=1 } next }
+
+		{ print }
+
+		END { if(!dot) print "DNSOverTLS=no" }
+	' "$RESOLVED_CONF" > "$tmp_file"
+
+	cat "$tmp_file" > "$RESOLVED_CONF"
+	rm -f "$tmp_file"
+
+
+	systemctl restart systemd-resolved
+	nmcli connection up "$CONN_NAME" >/dev/null || true
+
+	echo "OFF: DHCP DNS allowed + DoT disabled globally"
+	echo "Active: $CONN_NAME ($CONN_TYPE on $CONN_DEV)"
+}
+
+if [[ "$MODE" == "on" ]]; then
+	apply_on
+else
+	apply_off
+fi
